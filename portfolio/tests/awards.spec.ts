@@ -39,12 +39,12 @@ test.describe("awards · homepage", () => {
     await expect(section(page)).toHaveAttribute("aria-labelledby", "awards-index");
     await expect(section(page).locator(".section-index")).toContainText("[08]");
     await expect(section(page).locator(".section-index")).toContainText("Awards & Achievements");
-    await expect(section(page).locator("h2")).toHaveText("Qualification record · 18 entries");
+    await expect(section(page).locator("h2")).toHaveText("Qualification record · 19 entries");
     await expect(surface(page)).toHaveAttribute("data-surface", "paper");
     await expect(section(page).locator(".certificate")).toHaveCount(1);
     // The record is complete: nothing in it is a placeholder, and it can be filtered by category.
     await expect(section(page).locator("[data-todo]")).toHaveCount(0);
-    await expect(section(page).locator(".record__filters button")).toHaveCount(7);
+    await expect(section(page).locator(".record__filters button")).toHaveCount(8);
   });
 });
 

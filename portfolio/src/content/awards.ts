@@ -78,6 +78,25 @@ export const awards: Award[] = [
     ],
   },
   {
+    id: "national-olympiads",
+    title: "National Olympiads, Phase II Winner",
+    issuer: "Ministry of Education, Berat Local Education Office",
+    // Six results across 2020–2023; the year the last two were won.
+    year: 2023,
+    category: "competition",
+    placement: "2× 1st · 3× 2nd · 1× 3rd · 2020–2023",
+    why: "Won phase II of the Albanian national olympiads in six subject-years at Gjimnazi Babë Dudë Karbunara: first in Physics and Informatics (2022–2023), second in Physics (2020–2021, 2021–2022) and History, third in Geography.",
+    featured: false,
+    gallery: [
+      photo(
+        "national-olympiads-preview.jpg",
+        "Verification letter",
+        "Verification letter from the Berat Local Education Office confirming Shpëtim Shabanaj as a phase II winner of the national olympiads in Physics, Geography, History and Informatics between 2020 and 2023",
+        "national-olympiads.pdf",
+      ),
+    ],
+  },
+  {
     id: "epoka-full-scholarship",
     title: "Full Scholarship",
     issuer: "Epoka University",

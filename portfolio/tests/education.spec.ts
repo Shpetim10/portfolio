@@ -122,13 +122,16 @@ test.describe("education · homepage", () => {
   test("distinctions link to their award cards", async ({ page }) => {
     await page.goto("/");
     const linked = section(page).locator("ul[aria-label='Distinctions'] a.tag--link");
-    await expect(linked).toHaveCount(4);
+    await expect(linked).toHaveCount(5);
     await expect(
       section(page).getByRole("link", { name: /^Rank #1 in program\s*, View award$/ }),
     ).toHaveAttribute("href", "#award-first-ranked-graduate");
     await expect(
       section(page).getByRole("link", { name: /^Prime Minister's Gold Medal\s*, View award$/ }),
     ).toHaveAttribute("href", "#award-pm-gold-medal");
+    await expect(
+      section(page).getByRole("link", { name: /^National olympiad winner\s*, View award$/ }),
+    ).toHaveAttribute("href", "#award-national-olympiads");
     await expect(
       section(page).getByRole("link", { name: /^100% scholarship\s*, View award$/ }),
     ).toHaveAttribute("href", "#award-epoka-full-scholarship");
@@ -220,7 +223,7 @@ test.describe("education · mobile", () => {
     const heights = await section(page)
       .locator("a.tag--link, .schooling__project")
       .evaluateAll((all) => all.map((a) => a.getBoundingClientRect().height));
-    expect(heights.length).toBe(9);
+    expect(heights.length).toBe(10);
     for (const height of heights) expect(height).toBeGreaterThanOrEqual(44);
   });
 });

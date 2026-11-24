@@ -47,7 +47,10 @@ export const education: Education[] = [
     end: "2023-06",
     status: "completed",
     grade: { value: 9.94, scaleMin: 0, scaleMax: 10, label: "Average" },
-    distinctions: [{ label: "Prime Minister's Gold Medal", awardId: "pm-gold-medal" }],
+    distinctions: [
+      { label: "Prime Minister's Gold Medal", awardId: "pm-gold-medal" },
+      { label: "National olympiad winner", awardId: "national-olympiads" },
+    ],
     featured: false,
   },
 ];
