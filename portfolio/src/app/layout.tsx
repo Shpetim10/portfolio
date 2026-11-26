@@ -1,3 +1,4 @@
+import { Analytics } from "@vercel/analytics/next";
 import type { Metadata, Viewport } from "next";
 import { Preloader } from "@/components/chrome/Preloader";
 import { SiteHeader } from "@/components/chrome/SiteHeader";
@@ -78,6 +79,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           <PageWipe />
           <Cursor />
         </MotionProvider>
+        <Analytics />
       </body>
     </html>
   );
