@@ -3,25 +3,15 @@
  * canvas animates inside its own bitmap, the compass point by transform.
  * Tokens only.
  *
- * The grid is sized from the container's width alone, as the sculpture's is:
- * font-size makes `cols` monospace advances span exactly 100cqi, and the line
- * height makes every cell --drawing-cell (width / height) — the ratio the
- * tracer derived the rows from. The <pre>'s box is fully determined before any
- * font loads, and the canvas and SVG take that box over without a pixel of shift.
+ * The box is square, as the traced crop is: its size is fully determined by
+ * the container's width before any image loads, and the still, the canvas and
+ * the SVG all fill it exactly, so the canvas takes over without a pixel of shift.
  */
 
 @layer components {
   .drawing {
-    /* Martian Mono's advance, in em (base.css). TODO(fonts): recompute for Berkeley Mono. */
-    --drawing-advance: 0.7;
-    --drawing-line: calc(1em * var(--drawing-advance) / var(--drawing-cell));
-    /* The canvas reads its ink from here. */
-    --drawing-ink: var(--color-bone);
-    /* Box height / width: the orbit is squashed by it to stay on the (stretched) circle. */
-    --drawing-squash: calc(var(--drawing-rows) / (var(--drawing-cols) * var(--drawing-cell)));
-
     position: relative;
-    container-type: inline-size;
+    aspect-ratio: 1;
     background: var(--color-carbon);
   }
 
@@ -38,39 +28,20 @@
     pointer-events: none;
   }
 
-  .drawing__pre {
-    /* Above the geometry: the figure is drawn over Leonardo's construction. */
-    position: relative;
-    display: grid;
-    width: 100%;
-    height: calc(var(--drawing-rows) * var(--drawing-line));
-    margin: 0;
-    overflow: hidden;
-    font-family: var(--font-mono);
-    font-size: calc(100cqi / var(--drawing-cols) / var(--drawing-advance));
-    font-weight: 400;
-    font-variant-ligatures: none;
-    font-feature-settings:
-      "liga" 0,
-      "calt" 0;
-    line-height: var(--drawing-line);
-    letter-spacing: 0;
-    white-space: pre;
-    color: var(--drawing-ink);
-    user-select: none;
-  }
-
-  /* One text layer per alpha level, stacked in the same cell. */
-  .drawing__layer {
-    grid-area: 1 / 1;
-  }
-
+  /* Above the geometry: the figure is drawn over Leonardo's construction. */
+  .drawing__still,
+  .drawing__image,
   .drawing__canvas {
     position: absolute;
     inset: 0;
+    display: block;
     width: 100%;
     height: 100%;
     pointer-events: none;
+    user-select: none;
+  }
+
+  .drawing__canvas {
     visibility: hidden;
   }
 
@@ -78,12 +49,12 @@
     visibility: visible;
   }
 
-  .drawing[data-live] .drawing__pre {
+  .drawing[data-live] .drawing__still {
     visibility: hidden;
   }
 
-  /* The compass point: a square box the circle's diameter wide, squashed onto the
-     stretched circle; the arm turns inside it, the point rides its bottom edge. */
+  /* The compass point: a square box the circle's diameter wide, centred on it;
+     the arm turns inside it, the point rides its bottom edge. */
   .drawing__orbit {
     position: absolute;
     top: calc(var(--drawing-cy) * 100%);
@@ -92,7 +63,7 @@
     aspect-ratio: 1;
     pointer-events: none;
     opacity: 0;
-    transform: translate(-50%, -50%) scaleY(var(--drawing-squash));
+    transform: translate(-50%, -50%);
     transition: opacity var(--duration-small) var(--ease-settle);
   }
 

@@ -1,18 +1,17 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { cx } from "@/components/ui/cx";
 import { useDeviceTier } from "@/motion/hooks/useDeviceTier";
 import { useReducedMotion } from "@/motion/hooks/useReducedMotion";
 import type { DrawingEngine, DrawingStats } from "./engine";
-import { layersOf } from "./grid";
 import {
   anchorsOf,
   type DrawingAnchors,
   type DrawingData,
   type DrawingGeometry,
   type DrawingPoint,
-  type DrawingSize,
+  type DrawingSource,
 } from "./model";
 
 export type { DrawingAnchors };
@@ -21,7 +20,8 @@ export type GlyphLineDrawingProps = {
   data: DrawingData;
   /** 0 → 1: blank sheet → square → circle → figure → navel. The parent owns scrolling. */
   progress: number;
-  size: DrawingSize;
+  /** The box's rendered width, for the image's srcset (the `sizes` attribute). */
+  sizes?: string;
   /** Anchor points for the parent's annotations; reported on mount and on every resize. */
   onLayout?: (anchors: DrawingAnchors) => void;
   className?: string;
@@ -35,6 +35,11 @@ export type GlyphLineDrawingProps = {
 const SQUARE = [0, 0.3] as const;
 const CIRCLE = [0.25, 0.55] as const;
 const NAVEL = [0.95, 1] as const;
+
+/** The bridge's box: the desktop plate (Leonardo's square / its share), else nearly the viewport. */
+const SIZES = "(width >= 64rem) min(82vh, 790px), 92vw";
+
+const srcSet = (sources: DrawingSource[]) => sources.map(({ src, width }) => `${src} ${width}w`).join(", ");
 
 const span = (progress: number, [from, to]: readonly [number, number]) =>
   Math.min(1, Math.max(0, (progress - from) / (to - from)));
@@ -57,24 +62,26 @@ function pathsOf({ square, circle }: DrawingGeometry, sx: number, sy: number) {
 }
 
 /**
- * T09c · Leonardo's Vitruvian Man as a line drawing: the square and circle as
- * exact vector hairlines, the figure traced in code symbols that follow the
- * direction of his strokes, all driven by one `progress` value.
+ * T09c · Leonardo's Vitruvian Man, drawn in code: the square and circle as
+ * exact vector hairlines, the figure as micrography — every pen stroke a line
+ * of code running along it, the face a fine halftone of glyphs (rendered at
+ * build by scripts/drawing/trace.mjs) — all driven by one `progress` value.
  *
  * Server-renders the FINAL state (the no-JS and reduced-motion state): the SVG
- * fully drawn and a <pre> with the final glyph grid. On the client a canvas of
- * the identical box takes over the glyphs; the <pre> stays in flow, hidden, so
- * the swap cannot shift layout. Decorative: every layer is aria-hidden and the
+ * fully drawn and the finished figure as a lazy <picture>. On the client a
+ * canvas over the identical box takes over, drawing that same image as it
+ * forms from the navel outward; the picture stays in place, hidden, so the
+ * swap cannot shift layout. Decorative: every layer is aria-hidden and the
  * parent supplies the figcaption.
  *
- * The geometry lives in the image's normalised space (viewBox 0 0 1 1,
- * stretched to the box exactly as the glyph grid is), so the hairlines and the
- * glyphs can never drift apart.
+ * The box is square, as the traced crop is, and the geometry lives in its
+ * normalised space (viewBox 0 0 1 1), so the hairlines and the figure can
+ * never drift apart.
  */
 export function GlyphLineDrawing({
   data,
   progress,
-  size,
+  sizes = SIZES,
   onLayout,
   className,
   reducedMotion,
@@ -83,14 +90,11 @@ export function GlyphLineDrawing({
   const reduced = useReducedMotion() || reducedMotion === true;
   const tier = useDeviceTier();
   const lowTier = tier === "low";
-  // Low tier: the lighter grid. Same aspect, so the box barely moves.
-  const gridSize: DrawingSize = lowTier ? "mobile" : size;
-  const grid = data.grids[gridSize];
-  const layers = useMemo(() => layersOf(grid), [grid]);
   const { circle, navel } = data.geometry;
+  const { image } = data;
 
   const rootRef = useRef<HTMLDivElement>(null);
-  const preRef = useRef<HTMLPreElement>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<DrawingEngine | null>(null);
   const progressRef = useRef(progress);
@@ -98,7 +102,7 @@ export function GlyphLineDrawing({
   const onLayoutRef = useRef(onLayout);
 
   // Which engine has painted; the canvas only shows once it matches the current one.
-  const engineKey = `${gridSize}:${lowTier}`;
+  const engineKey = `engine:${lowTier}`;
   const [liveKey, setLiveKey] = useState<string | null>(null);
   /** The box in CSS px, once measured. */
   const [box, setBox] = useState<{ width: number; height: number } | null>(null);
@@ -137,25 +141,27 @@ export function GlyphLineDrawing({
   }, [data.geometry]);
 
   useEffect(() => {
-    // Tier unknown until the client has measured: hold the <pre> until then.
+    // Tier unknown until the client has measured: hold the still until then.
     if (reduced || tier === null) return;
     const root = rootRef.current;
-    const pre = preRef.current;
+    const still = imageRef.current;
     const canvas = canvasRef.current;
-    if (!root || !pre || !canvas) return;
+    if (!root || !still || !canvas) return;
 
     // The engine is its own chunk: nothing about it is needed before the first paint.
     let engine: DrawingEngine | null = null;
     let cancelled = false;
     import("./engine").then(({ DrawingEngine }) => {
       if (cancelled) return;
+      const { circle, navel } = data.geometry;
       engine = new DrawingEngine({
-        data,
-        size: gridSize,
-        lowTier,
         root,
-        pre,
         canvas,
+        image: still,
+        navel,
+        // All ink lies inside Leonardo's circle: its far edge, seen from the navel.
+        reach: circle.r + Math.hypot(navel.x - circle.cx, navel.y - circle.cy),
+        lowTier,
         progress: progressRef.current,
         onReady: () => setLiveKey(engineKey),
         onFrame: (stats) => onFrameRef.current?.(stats),
@@ -167,7 +173,7 @@ export function GlyphLineDrawing({
       engine?.destroy();
       engineRef.current = null;
     };
-  }, [data, gridSize, lowTier, reduced, tier, engineKey]);
+  }, [data, lowTier, reduced, tier, engineKey]);
 
   const { cx: ccx, cy: ccy, r } = circle;
   /*
@@ -194,9 +200,6 @@ export function GlyphLineDrawing({
       data-orbit={(live && p >= CIRCLE[1]) || undefined}
       style={
         {
-          "--drawing-cols": grid.cols,
-          "--drawing-rows": grid.rows,
-          "--drawing-cell": data.cellRatio,
           "--drawing-cx": ccx,
           "--drawing-cy": ccy,
           "--drawing-r": r,
@@ -215,13 +218,23 @@ export function GlyphLineDrawing({
         <path d={paths.right} {...circleStroke} />
         <path d={paths.left} {...circleStroke} />
       </svg>
-      <pre ref={preRef} aria-hidden="true" className="drawing__pre">
-        {layers.map((layer) => (
-          <span key={layer.level} className="drawing__layer" style={{ opacity: layer.alpha }}>
-            {layer.text}
-          </span>
-        ))}
-      </pre>
+      <picture className="drawing__still">
+        <source type="image/avif" srcSet={srcSet(image.sources.avif)} sizes={sizes} />
+        {/* Pre-optimised at build (AVIF + WebP); next/image needs a server. Decorative: alt="". */}
+        <img
+          ref={imageRef}
+          src={image.sources.webp.at(-1)?.src}
+          srcSet={srcSet(image.sources.webp)}
+          sizes={sizes}
+          width={image.width}
+          height={image.height}
+          alt=""
+          aria-hidden="true"
+          loading="lazy"
+          decoding="async"
+          className="drawing__image"
+        />
+      </picture>
       {!reduced && <canvas ref={canvasRef} aria-hidden="true" className="drawing__canvas" />}
       {!reduced && (
         <span aria-hidden="true" className="drawing__orbit">

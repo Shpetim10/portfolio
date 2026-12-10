@@ -3,29 +3,36 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import type { DrawingStats } from "@/components/drawing/engine";
 import { GlyphLineDrawing, type DrawingAnchors } from "@/components/drawing/GlyphLineDrawing";
-import type { DrawingData, DrawingGeometry, DrawingSize } from "@/components/drawing/model";
+import type { DrawingData, DrawingGeometry } from "@/components/drawing/model";
 import { cx } from "@/components/ui/cx";
 import { gsap } from "@/motion/gsap";
 
 /** assets-src/vitruvian/config.json: the traced geometry plus the tracer's own settings. */
+type Ellipse = { cx: number; cy: number; rx: number; ry: number };
+
 export type TracerConfig = DrawingGeometry & {
   crop: { left: number; top: number; size: number };
   exclude: { x: number; y: number; w: number; h: number }[];
-  inkThreshold: number;
+  /** The hair (smaller runs of code) and the face (the halftone). */
+  head: Ellipse;
+  face: Ellipse;
+  inkFloor: number;
+  strokeThreshold: number;
   geometryMaskPx: number;
-  colsDesktop: number;
-  colsMobile: number;
 };
 
-const SIZES: DrawingSize[] = ["desktop", "mobile"];
+/** The stage's width: the desktop plate, or a phone's (where the code reads as fine linework). */
+type Stage = "desktop" | "mobile";
+const STAGES: Stage[] = ["desktop", "mobile"];
+const STAGE_SIZES: Record<Stage, string> = { desktop: "48rem", mobile: "21rem" };
 /** Seconds per sweep leg, 0 → 1 or back: slow enough to watch every phase. */
 const SWEEP_SECONDS = 6;
 const READOUT_MS = 500;
 const SCAN = "/assets/lab/vitruvian-scan.webp";
-const MARKS = [0, 0.25, 0.3, 0.45, 0.55, 0.95, 1];
+const MARKS = [0, 0.25, 0.3, 0.45, 0.55, 0.7, 0.95, 1];
 
-type Readout = { fps: number; avg: number; max: number; active: number };
-const IDLE: Readout = { fps: 0, avg: 0, max: 0, active: 0 };
+type Readout = { fps: number; avg: number; max: number; front: number };
+const IDLE: Readout = { fps: 0, avg: 0, max: 0, front: 0 };
 
 const fixed = (value: number, digits = 3) => value.toFixed(digits);
 
@@ -79,6 +86,17 @@ function ConfigOverlay({ config }: { config: TracerConfig }) {
         vectorEffect="non-scaling-stroke"
       />
       <ellipse cx={circle.cx} cy={circle.cy} rx={circle.r} ry={circle.r} vectorEffect="non-scaling-stroke" />
+      {[config.head, config.face].map((e, i) => (
+        <ellipse
+          key={`e${i}`}
+          cx={e.cx}
+          cy={e.cy}
+          rx={e.rx}
+          ry={e.ry}
+          strokeDasharray="2 3"
+          vectorEffect="non-scaling-stroke"
+        />
+      ))}
       {config.exclude.map((rect, i) => (
         <rect
           key={i}
@@ -100,7 +118,7 @@ function ConfigOverlay({ config }: { config: TracerConfig }) {
 
 export function DrawingLab({ data, config }: { data: DrawingData; config: TracerConfig }) {
   const [progress, setProgress] = useState(1);
-  const [size, setSize] = useState<DrawingSize>("desktop");
+  const [stage, setStage] = useState<Stage>("desktop");
   const [reduced, setReduced] = useState(false);
   const [sweeping, setSweeping] = useState(false);
   const [scan, setScan] = useState(false);
@@ -112,13 +130,13 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
   const [readout, setReadout] = useState<Readout>(IDLE);
 
   // Frame stats accumulate here and publish twice a second, so the readout doesn't re-render per frame.
-  const window_ = useRef({ frames: 0, total: 0, max: 0, active: 0, since: 0 });
+  const window_ = useRef({ frames: 0, total: 0, max: 0, front: 0, since: 0 });
   const onFrame = useCallback((stats: DrawingStats) => {
     const w = window_.current;
     w.frames++;
     w.total += stats.ms;
     w.max = Math.max(w.max, stats.ms);
-    w.active = stats.active;
+    w.front = stats.front;
   }, []);
 
   useEffect(() => {
@@ -128,9 +146,9 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
       const now = performance.now();
       const seconds = (now - w.since) / 1000;
       setReadout(
-        w.frames ? { fps: w.frames / seconds, avg: w.total / w.frames, max: w.max, active: w.active } : IDLE,
+        w.frames ? { fps: w.frames / seconds, avg: w.total / w.frames, max: w.max, front: w.front } : IDLE,
       );
-      window_.current = { frames: 0, total: 0, max: 0, active: 0, since: now };
+      window_.current = { frames: 0, total: 0, max: 0, front: w.front, since: now };
     }, READOUT_MS);
     return () => clearInterval(id);
   }, []);
@@ -151,7 +169,7 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
     };
   }, [sweeping]);
 
-  const grid = data.grids[size];
+  const { stats } = data;
   const track = (event: PointerEvent<HTMLDivElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
     setPointer({ x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height });
@@ -161,7 +179,7 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
     <section aria-label="Drawing bench" className="layout-grid gap-y-12 pb-32">
       <figure className="col-span-full m-0 lg:col-span-8">
         <div
-          className={cx("relative mx-auto", size === "mobile" ? "max-w-[21rem]" : "max-w-[48rem]")}
+          className={cx("relative mx-auto", stage === "mobile" ? "max-w-[21rem]" : "max-w-[48rem]")}
           onPointerMove={track}
           onPointerLeave={() => setPointer(null)}
           data-testid="drawing-stage"
@@ -169,13 +187,13 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
           <GlyphLineDrawing
             data={data}
             progress={progress}
-            size={size}
+            sizes={STAGE_SIZES[stage]}
             reducedMotion={reduced}
             onFrame={onFrame}
             onLayout={setAnchors}
           />
           {scan && (
-            // eslint-disable-next-line @next/next/no-img-element -- a lab-only overlay, stretched exactly like the grid
+            // eslint-disable-next-line @next/next/no-img-element -- a lab-only overlay, stretched exactly like the figure
             <img
               src={SCAN}
               alt=""
@@ -199,7 +217,8 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
           )}
         </div>
         <figcaption className="mt-3 text-center font-mono text-micro text-dust uppercase">
-          Vitruvian Man, traced in code · {grid.cols} × {grid.rows} cells · after Leonardo da Vinci, c. 1490
+          Vitruvian Man, drawn in code · {stats.glyphs.toLocaleString("en")} glyphs along {stats.strokes}{" "}
+          strokes · after Leonardo da Vinci, c. 1490
         </figcaption>
       </figure>
 
@@ -246,20 +265,20 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
           </Toggle>
         </Control>
 
-        <Control label="Grid">
-          <div className="flex gap-2" role="group" aria-label="Grid size">
-            {SIZES.map((option) => (
+        <Control label="Stage">
+          <div className="flex gap-2" role="group" aria-label="Stage width">
+            {STAGES.map((option) => (
               <button
                 key={option}
                 type="button"
-                aria-pressed={size === option}
-                onClick={() => setSize(option)}
+                aria-pressed={stage === option}
+                onClick={() => setStage(option)}
                 className={cx(
                   "h-10 border border-hairline px-4 font-mono text-label uppercase",
-                  size === option ? "bg-bone text-ink" : "text-bone hover:bg-gunmetal",
+                  stage === option ? "bg-bone text-ink" : "text-bone hover:bg-gunmetal",
                 )}
               >
-                {option} {data.grids[option].cols}×{data.grids[option].rows}
+                {option} {STAGE_SIZES[option]}
               </button>
             ))}
           </div>
@@ -287,7 +306,7 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
             onChange={(event) => setScanOpacity(Number(event.target.value))}
           />
           <Toggle checked={overlay} onChange={setOverlay}>
-            Configured square, circle, navel, excluded rects
+            Configured square, circle, navel, head, face, excluded rects
           </Toggle>
           <Toggle checked={showAnchors} onChange={setShowAnchors}>
             Layout anchors
@@ -302,8 +321,8 @@ export function DrawingLab({ data, config }: { data: DrawingData; config: Tracer
             <dd data-testid="frame-avg">{readout.avg.toFixed(2)} ms</dd>
             <dt className="text-dust">Frame max</dt>
             <dd data-testid="frame-max">{readout.max.toFixed(2)} ms</dd>
-            <dt className="text-dust">Fading cells</dt>
-            <dd data-testid="active">{readout.active}</dd>
+            <dt className="text-dust">Figure</dt>
+            <dd data-testid="front">{fixed(readout.front)}</dd>
             <dt className="text-dust">Pointer</dt>
             <dd data-testid="pointer">{pointer ? `${fixed(pointer.x)} · ${fixed(pointer.y)}` : "—"}</dd>
           </dl>

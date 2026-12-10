@@ -65,8 +65,7 @@ files. Run a script only when you change its inputs.
 | Command               | Input → output                                                                                  |
 | --------------------- | ----------------------------------------------------------------------------------------------- |
 | `pnpm sculpture`      | `assets-src/victory/` → `src/content/sculpture/victory.json` (glyph sculpture grid)             |
-| `pnpm drawing:glyphs` | Martian Mono in Chromium → `assets-src/vitruvian/glyphs.png` (glyph atlas; re-run on font change) |
-| `pnpm drawing`        | `assets-src/vitruvian/` → `src/content/drawing/vitruvian.json` + lab alignment scan             |
+| `pnpm drawing`        | `assets-src/vitruvian/` → micrography in Chromium → `public/assets/drawing/vitruvian-*.{avif,webp}` + `src/content/drawing/vitruvian.json` + lab scan (re-run after editing `scripts/drawing/trace.mjs`: the figure is written in its source) |
 | `pnpm brand:options`  | `scripts/brand/geometry.mjs` → `assets-src/brand/options/` (Sh² variants for `/lab/logo`)       |
 | `pnpm brand`          | Chosen Sh² mark → `assets-src/brand/*.svg` + `src/components/brand/geometry.ts`                 |
 | `pnpm brand:icons`    | `assets-src/brand/mark-square.svg` → `src/app/favicon.ico`, `icon.svg`, `apple-icon.png`        |

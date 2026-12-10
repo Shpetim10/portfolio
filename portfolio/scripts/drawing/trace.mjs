@@ -1,12 +1,19 @@
 /**
- * T09c · Build-time tracer for the glyph line drawing.  `pnpm drawing`
+ * T09c · Build-time tracer for the Vitruvian Man, drawn in code.  `pnpm drawing`
  *
- * Reads assets-src/vitruvian/vitruvian-man.jpg, its config.json and the glyph
- * atlas glyphs.png (from glyphs.mjs, `pnpm drawing:glyphs`), and writes
- *  - src/content/drawing/vitruvian.json: per grid size (desktop / mobile) the
- *    ink cells of the figure with their coverage, stroke direction and
- *    formation order, the FINAL glyph grid as text for the server-rendered
- *    <pre>, and Leonardo's square, circle and navel, normalised;
+ * Micrography: every pen stroke of Leonardo's figure becomes a smooth path, and
+ * a continuous line of code runs along it, its size swelling with his line
+ * weight. From a distance the figure reads as a fine pen drawing; up close
+ * every line is text — the source of this very script. The face, which
+ * Leonardo modelled in shading rather than in lines, becomes a fine halftone of
+ * glyphs.
+ *
+ * Reads assets-src/vitruvian/vitruvian-man.jpg and its config.json, and writes
+ *  - public/assets/drawing/vitruvian-{SIZES}.{avif,webp}: the final drawing,
+ *    bone on transparent, square crop (GlyphLineDrawing's still and the
+ *    engine's source);
+ *  - src/content/drawing/vitruvian.json: Leonardo's square, circle and navel,
+ *    normalised, plus the image sources and the trace's statistics;
  *  - public/assets/lab/vitruvian-scan.webp: the cropped scan, for the lab's
  *    alignment overlay.
  *
@@ -15,49 +22,57 @@
  *  1. Greyscale. The paper tone, stains and the lighting gradient are estimated
  *     by a max filter (which erases the thin dark strokes) and a wide blur, and
  *     divided out: darkness = (background − pixel) / background.
- *  2. Adaptive threshold: ink where darkness exceeds inkThreshold × the
- *     strongest ink in the drawing (a high percentile, so it is robust).
- *  3. Only the inside of the circle is traced, minus a band of geometryMaskPx
+ *  2. Only the inside of the circle is traced, minus a band of geometryMaskPx
  *     around Leonardo's own square and circle (code redraws them), minus the
- *     `exclude` rects (handwriting and stains inside the circle). Hysteresis
- *     keeps only ink connected to a dark core (SEED); specks under MIN_EXTENT
- *     px go, and so do background hatching and small islands off the figure.
- *  4. The ink is thinned to one-pixel centrelines and redrawn at glyph
- *     resolution (MATCH_W × MATCH_H px per cell, monospace ratio CELL_RATIO)
- *     as lines of the font's own stem width.
- *  5. Each cell takes the glyph whose shape, as the browser renders it (the
- *     atlas), correlates best with its patch of those lines (both blurred, so
- *     a pixel's offset does not matter; a margin around the cell lets strokes
- *     run on into the neighbours), or stays empty when too little line
- *     crosses it. Line cells choose among strokes, curves and ticks only.
- *  6. The head (config.tone ellipses) is shading as much as contour: there the
- *     target is its darkness, and the glyph with the least squared error wins,
- *     so a cell's tone counts as well as its shape (hair, eyes, shadows).
- *  7. Alpha comes from the ink coverage, normalised to one stroke of STROKE_PX
- *     crossing the cell. Formation order = distance from the navel (in image
- *     pixels, so it is round, not stretched by the cell shape), normalised 0–1.
+ *     `exclude` rects (handwriting and stains inside the circle). Darkness is
+ *     ramped from config.inkFloor (paper) to full ink (a high percentile), and
+ *     paper grain under DUST_EXTENT px is cleared. Hatching stays: it is
+ *     Leonardo's shading.
+ *  3. Ink above config.strokeThreshold is thinned to one-pixel centrelines
+ *     (Zhang–Suen) and walked into chains, each continuing in its own
+ *     direction through junctions; chains are smoothed and turned to read left
+ *     to right (near-vertical ones downwards).
+ *  4. Each chain takes a run of code: font size from the stroke's width (its
+ *     distance transform), smaller for hatching and inside config.head; alpha
+ *     from its darkness. Runs too short for a few glyphs are dropped.
+ *  5. Inside config.face the chains give way to a halftone: one glyph per cell
+ *     of a fine monospace grid, density and alpha from the local darkness,
+ *     feathered into the hair at the ellipse's edge.
+ *  6. The whole is laid out as SVG (text on paths) and rasterised in Chromium,
+ *     in the site's own Martian Mono, exactly as the browser draws it; the
+ *     alpha is kept and the colour set to the bone token, then encoded.
  *
- * Deterministic: the same inputs always produce byte-identical output.
- * `--debug <dir>` also writes the traced ink mask there as ink.png.
+ * Deterministic: the same inputs on the same machine produce identical output.
+ * `--debug <dir>` also writes the soft ink (ink.png) and the layout (layout.html).
  */
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { chromium } from "@playwright/test";
 import sharp from "sharp";
-import { CELL_RATIO, CROSSING, FAMILIES, LEVELS, Stroke } from "../../src/components/drawing/model.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../..");
+const SELF = fileURLToPath(import.meta.url);
 const SOURCE_DIR = resolve(ROOT, "assets-src/vitruvian");
 const IMAGE = resolve(SOURCE_DIR, "vitruvian-man.jpg");
 const CONFIG = resolve(SOURCE_DIR, "config.json");
-const GLYPHS_PNG = resolve(SOURCE_DIR, "glyphs.png");
-const GLYPHS_JSON = resolve(SOURCE_DIR, "glyphs.json");
+const FONT = resolve(ROOT, "src/styles/fonts/martian-mono-latin-400-normal.woff2");
+const TOKENS = resolve(ROOT, "src/styles/tokens.css");
 const OUT = resolve(ROOT, "src/content/drawing/vitruvian.json");
+const IMAGE_DIR = resolve(ROOT, "public/assets/drawing");
+const IMAGE_URL = "/assets/drawing";
 const SCAN_OUT = resolve(ROOT, "public/assets/lab/vitruvian-scan.webp");
-const BUDGET = 30 * 1024;
 /** The lab overlay only needs to cover the drawing's box on screen. */
 const SCAN_SIZE = 860;
+/**
+ * Rendered widths (px). The desktop box is at most ~790 CSS px wide (the
+ * 620 px square over Leonardo's square, 0.785 of the crop): 1600 covers it at
+ * DPR 2; 900 covers phones (≤ 92vw) up to DPR 2.5.
+ */
+const SIZES = [900, 1600];
+/** JSON budget: geometry and metadata only, so it stays tiny. */
+const BUDGET = 4 * 1024;
 
 /*
  * Sizes in px are at the crop's resolution (1720 px across the drawing, where
@@ -69,47 +84,42 @@ const BG_DILATE = 13;
 const BG_SIGMA = 24;
 /** Percentile of darkness inside the traced region taken as "full ink". */
 const INK_REF_PERCENTILE = 0.995;
-/** Hysteresis: an ink component is kept only if some pixel of it reaches this share of full ink. */
-const SEED = 0.7;
-/** Ink components spanning fewer px than this (either axis) are paper grain or dust, not strokes. */
-const MIN_EXTENT = 24;
-/**
- * Hatching: a pixel of a short near-horizontal stroke (horizontal run under
- * HATCH_LENGTH px) with HATCH_BANDS or more separate ink bands within
- * ±HATCH_REACH px above and below.
- */
-const HATCH_BANDS = 4;
-const HATCH_REACH = 20;
-const HATCH_LENGTH = 64;
-/** Gaps (px) a stroke may have and still be one run; paper (px) that separates two bands. */
-const RUN_GAP = 3;
-const BAND_GAP = 3;
-/** A lone stroke no taller than this (px) and shorter than HATCH_LENGTH is a hatching leftover. */
-const DASH_HEIGHT = 8;
-/** Ink components this large (px, either axis) are strokes of the figure; smaller ones must lie within NEAR px of one. */
-const MAJOR_EXTENT = 120;
-const NEAR = 12;
-/** Width (px) of one of Leonardo's strokes: one stroke across a cell = full coverage. */
-const STROKE_PX = 4.4;
-/** Least coverage of a cell that takes a glyph: a faint stroke still draws, at the lower levels. */
-const LINE_COVERAGE = 150;
-/** Shaded regions (config.tone): darkness at and above TONE_FULL is the darkest target; each region sets its own floor. */
-const TONE_FULL = 0.62;
-/** Matching tile (px per cell): the glyph atlas downsampled, and the target drawn, at this size. */
-const MATCH_W = 12;
-const MATCH_H = 20;
-/** Matching margin (px) around each cell, and the blur (σ, px) that makes the match tolerant of a pixel's offset. */
-const PAD = 5;
-const MATCH_SIGMA = 2;
-/** A line cell stays empty below this much target ink: EMPTY × one stem crossing it top to bottom. */
-const EMPTY = 0.45;
-/** The glyphs a line cell is matched against: strokes, curves and ticks, no knots. */
-const LINE_GLYPHS = "|/\\-_¯()',.";
-/** A head cell may also take tone: these, with the line glyphs. */
-const HEAD_GLYPHS = "~:·+x*#%&@";
+/** Soft-ink components spanning fewer px than this are paper grain. */
+const DUST_EXTENT = 7;
+/** Chain smoothing: moving average over ± this many centreline pixels. */
+const SMOOTH = 3;
+/** Martian Mono's advance, in em (as drawing.css's former grid and base.css). */
+const ADVANCE = 0.7;
+/** Font size (px) of a contour run: BASE_FONT + WIDTH_FONT × the stroke's half-width, clamped. */
+const BASE_FONT = 4.6;
+const WIDTH_FONT = 1.4;
+const MIN_FONT = 6.2;
+const MAX_FONT = 9.5;
+/** A run darker than this (soft ink, 0–1) is a contour; lighter, it is hatching. */
+const HATCH_DARKNESS = 0.35;
+/** Alpha floors: a contour at its faintest, and a hatching stroke (shading stays behind the lines). */
+const CONTOUR_ALPHA = 0.7;
+const HATCH_ALPHA = 0.35;
+/** Hatching runs: this much smaller than a contour of the same width. */
+const HATCH_FONT = 0.85;
+/** Runs inside config.head (the hair): this much smaller, so curls stay curls. */
+const HEAD_FONT = 0.72;
+/** Fewest glyphs a run must hold to be drawn: a contour, and a hatching stroke (isolated words read as debris). */
+const MIN_GLYPHS = 3;
+const MIN_HATCH_GLYPHS = 5;
+/** Face halftone: font size (px), and the darkness gain from the blurred ink to glyph density. */
+const FACE_FONT = 3.4;
+const FACE_GAIN = 1.6;
+/** Face halftone: share of the ellipse's radius over which it fades into the hair. */
+const FACE_FEATHER = 0.35;
+/** Runs whose middle lies this deep inside the face (normalised radius²) give way to the halftone. */
+const FACE_CORE = 0.7;
+/** Halftone glyphs, sparse → dense. */
+const FACE_RAMP = ".':;-=+*x%#&@";
 
 /* Image ------------------------------------------------------------------- */
 
+/** The soft ink of the figure: 0 (paper) … 1 (full ink), N × N, row-major. */
 async function loadInk(config) {
   const { left, top, size } = config.crop;
   const N = size;
@@ -164,82 +174,29 @@ async function loadInk(config) {
 
   inside.sort((a, b) => a - b);
   const full = inside[Math.floor(inside.length * INK_REF_PERCENTILE)] || 1;
-  const ink = new Float32Array(N * N);
+  const floor = config.inkFloor;
+  const soft = new Float32Array(N * N);
   for (let i = 0; i < N * N; i++) {
-    const level = dark[i] / full;
-    if (region[i] && level > config.inkThreshold) ink[i] = Math.min(1, level);
+    if (region[i]) soft[i] = Math.max(0, Math.min(1, (dark[i] / full - floor) / (1 - floor)));
   }
-  dropSpecks(ink, N);
-  dropHatching(ink, N);
-  dropSpecks(ink, N);
-  dropStrays(ink, N);
-  return { N, ink, tone: dark, line: centrelines(ink, N) };
+  dropDust(soft, N);
+  return { N, soft };
 }
 
-/**
- * Clears Leonardo's shading: stacks of short parallel near-horizontal strokes.
- * At glyph resolution they would fill whole regions with dashes and read as a
- * mass, not as linework. A pixel counts as hatching when its stroke runs
- * horizontally but briefly (horizontal ink run under HATCH_LENGTH and at least
- * twice its vertical one) and its column crosses HATCH_BANDS or more separate
- * strokes within HATCH_REACH. Contours — lone or long lines — survive.
- */
-function dropHatching(ink, N) {
-  // The span of the stroke through (x, y) along (dx, dy), stepping over gaps of up to RUN_GAP px.
-  const run = (x, y, dx, dy) => {
-    let length = 1;
-    for (const s of [-1, 1]) {
-      for (let k = 1, gap = 0; gap <= RUN_GAP; k++) {
-        const nx = x + s * k * dx;
-        const ny = y + s * k * dy;
-        if (nx < 0 || ny < 0 || nx >= N || ny >= N) break;
-        if (ink[ny * N + nx]) {
-          length = Math.max(length, k + 1);
-          gap = 0;
-        } else gap++;
-      }
-    }
-    return length;
-  };
-  const hatch = [];
-  for (let y = 0; y < N; y++) {
-    for (let x = 0; x < N; x++) {
-      if (!ink[y * N + x]) continue;
-      const across = run(x, y, 1, 0);
-      if (across >= HATCH_LENGTH || across < 2 * run(x, y, 0, 1)) continue;
-      // Separate strokes: ink after at least BAND_GAP px of paper (a stroke the threshold split is one band).
-      let bands = 0;
-      let paper = BAND_GAP;
-      for (let k = Math.max(0, y - HATCH_REACH), end = Math.min(N - 1, y + HATCH_REACH); k <= end; k++) {
-        if (ink[k * N + x] > 0) {
-          if (paper >= BAND_GAP) bands++;
-          paper = 0;
-        } else paper++;
-      }
-      if (bands >= HATCH_BANDS) hatch.push(y * N + x);
-    }
-  }
-  for (const i of hatch) ink[i] = 0;
-}
-
-/**
- * Clears what is left of the background hatching: small ink islands off the
- * figure. Components spanning MAJOR_EXTENT px or more are the figure's strokes;
- * a smaller one survives only within NEAR px of one of them (a fingertip, a
- * feature of the face, a stroke the threshold broke in two).
- */
-function dropStrays(ink, N) {
-  const label = new Int32Array(N * N).fill(-1);
-  const extents = [];
+/** Clears paper grain: 8-connected ink components spanning fewer than DUST_EXTENT px. */
+function dropDust(ink, N) {
+  const seen = new Uint8Array(N * N);
   const stack = [];
+  const component = [];
   for (let start = 0; start < N * N; start++) {
-    if (!ink[start] || label[start] >= 0) continue;
-    const id = extents.length;
-    let [x0, y0, x1, y1] = [N, N, 0, 0];
-    label[start] = id;
+    if (!ink[start] || seen[start]) continue;
+    component.length = 0;
     stack.push(start);
+    seen[start] = 1;
+    let [x0, y0, x1, y1] = [N, N, 0, 0];
     while (stack.length) {
       const i = stack.pop();
+      component.push(i);
       const x = i % N;
       const y = (i / N) | 0;
       x0 = Math.min(x0, x);
@@ -252,23 +209,15 @@ function dropStrays(ink, N) {
           const ny = y + dy;
           if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
           const j = ny * N + nx;
-          if (ink[j] && label[j] < 0) {
-            label[j] = id;
+          if (ink[j] && !seen[j]) {
+            seen[j] = 1;
             stack.push(j);
           }
         }
       }
     }
-    extents.push(Math.max(x1 - x0, y1 - y0) + 1);
+    if (Math.max(x1 - x0, y1 - y0) + 1 < DUST_EXTENT) for (const i of component) ink[i] = 0;
   }
-  const major = (i) => label[i] >= 0 && extents[label[i]] >= MAJOR_EXTENT;
-  // Within NEAR px of the figure (a square neighbourhood): a max filter over the major mask.
-  const near = new Uint8Array(N * N);
-  for (let i = 0; i < N * N; i++) near[i] = major(i) ? 1 : 0;
-  const spread = maxFilter(near, N, 2 * NEAR + 1);
-  const keep = new Uint8Array(extents.length);
-  for (let i = 0; i < N * N; i++) if (label[i] >= 0 && spread[i]) keep[label[i]] = 1;
-  for (let i = 0; i < N * N; i++) if (label[i] >= 0 && !keep[label[i]]) ink[i] = 0;
 }
 
 /**
@@ -294,61 +243,39 @@ function maxFilter(pixels, N, width) {
   return pass(pass(pixels, true), false);
 }
 
-/**
- * Hysteresis and speck removal on 8-connected ink components, in scan order
- * (deterministic): a component survives only with a pixel at SEED or darker
- * (light hatching and paper tone have none) and an extent of MIN_EXTENT px;
- * a lone dash (≤ DASH_HEIGHT px tall, shorter than HATCH_LENGTH) is a hatching leftover.
- */
-function dropSpecks(ink, N) {
-  const seen = new Uint8Array(N * N);
-  const stack = [];
-  const component = [];
-  for (let start = 0; start < N * N; start++) {
-    if (!ink[start] || seen[start]) continue;
-    component.length = 0;
-    stack.push(start);
-    seen[start] = 1;
-    let peak = 0;
-    let [x0, y0, x1, y1] = [N, N, 0, 0];
-    while (stack.length) {
-      const i = stack.pop();
-      component.push(i);
-      const x = i % N;
-      const y = (i / N) | 0;
-      peak = Math.max(peak, ink[i]);
-      x0 = Math.min(x0, x);
-      x1 = Math.max(x1, x);
-      y0 = Math.min(y0, y);
-      y1 = Math.max(y1, y);
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx;
-          const ny = y + dy;
-          if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
-          const j = ny * N + nx;
-          if (ink[j] && !seen[j]) {
-            seen[j] = 1;
-            stack.push(j);
-          }
+/** Separable Gaussian blur of a w × h float image (zero outside). */
+function blur(pixels, w, h, sigma) {
+  const radius = Math.ceil(3 * sigma);
+  const kernel = Array.from({ length: 2 * radius + 1 }, (_, i) =>
+    Math.exp(-((i - radius) ** 2) / (2 * sigma * sigma)),
+  );
+  const total = kernel.reduce((a, b) => a + b, 0);
+  const k = kernel.map((v) => v / total);
+  const pass = (source, horizontal) => {
+    const out = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let sum = 0;
+        for (let t = -radius; t <= radius; t++) {
+          const sx = horizontal ? x + t : x;
+          const sy = horizontal ? y : y + t;
+          if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+          sum += source[sy * w + sx] * k[t + radius];
         }
+        out[y * w + x] = sum;
       }
     }
-    const width = x1 - x0 + 1;
-    const height = y1 - y0 + 1;
-    // A lone short dash is the last stroke of a hatching stack.
-    const dash = height <= DASH_HEIGHT && width < HATCH_LENGTH;
-    if (peak < SEED || Math.max(width, height) < MIN_EXTENT || dash) for (const i of component) ink[i] = 0;
-  }
+    return out;
+  };
+  return pass(pass(pixels, true), false);
 }
 
-/* Centrelines ------------------------------------------------------------- */
+/* Strokes ----------------------------------------------------------------- */
 
 /**
  * The centreline of every stroke, one pixel wide: the ink, closed by one pixel
  * (so a stroke Leonardo drew twice, a hair apart, becomes one line) and thinned
- * by Zhang–Suen. Sampling the centreline instead of the ink's coverage puts a
- * glyph wherever a stroke passes, so contours stay unbroken at any grid size.
+ * by Zhang–Suen.
  */
 function centrelines(ink, N) {
   const on = new Uint8Array(N * N);
@@ -389,317 +316,294 @@ function centrelines(ink, N) {
   return on;
 }
 
-/* Glyph shapes ------------------------------------------------------------ */
-
-/**
- * The glyphs as the browser draws them (glyphs.png, from glyphs.mjs), box-
- * downsampled to the matching tile (MATCH_W × MATCH_H), padded by PAD px and
- * blurred, with the squared norm each match needs.
- */
-async function loadGlyphs() {
-  const meta = JSON.parse(await readFile(GLYPHS_JSON, "utf8"));
-  if (meta.glyphs !== Object.values(FAMILIES).join("")) {
-    throw new Error("[drawing] glyphs.png is stale (FAMILIES changed): run `pnpm drawing:glyphs`");
-  }
-  const list = [...meta.glyphs];
-  const { data } = await sharp(GLYPHS_PNG).greyscale().raw().toBuffer({ resolveWithObject: true });
-  const f = meta.tileW / MATCH_W;
-  const stride = meta.tileW * list.length;
-  const PW = MATCH_W + 2 * PAD;
-  const PH = MATCH_H + 2 * PAD;
-  const shapes = list.map((glyph, k) => {
-    const tile = new Float32Array(PW * PH);
-    for (let y = 0; y < MATCH_H; y++) {
-      for (let x = 0; x < MATCH_W; x++) {
-        let sum = 0;
-        for (let j = 0; j < f; j++)
-          for (let i = 0; i < f; i++) sum += data[(y * f + j) * stride + k * meta.tileW + x * f + i];
-        tile[(y + PAD) * PW + x + PAD] = sum / (255 * f * f);
-      }
-    }
-    const ink = tile.reduce((a, b) => a + b, 0);
-    const shape = blur(tile, PW, PH, MATCH_SIGMA);
-    return { glyph, ink, shape, norm: shape.reduce((a, v) => a + v * v, 0) };
-  });
-  // The stem of "|": the stroke width the lines are drawn at, so a line and its glyph weigh the same.
-  const stem = shapes.find((s) => s.glyph === "|").ink / MATCH_H;
-  // The ink density of the densest glyph: what the darkest shade asks for.
-  const densest = Math.max(...shapes.map((s) => s.ink)) / (MATCH_W * MATCH_H);
-  return { shapes, stem, densest };
-}
-
-/** Separable Gaussian blur of a w × h float image (zero outside). */
-function blur(pixels, w, h, sigma) {
-  const radius = Math.ceil(3 * sigma);
-  const kernel = Array.from({ length: 2 * radius + 1 }, (_, i) =>
-    Math.exp(-((i - radius) ** 2) / (2 * sigma * sigma)),
-  );
-  const total = kernel.reduce((a, b) => a + b, 0);
-  const k = kernel.map((v) => v / total);
-  const pass = (source, horizontal) => {
-    const out = new Float32Array(w * h);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        let sum = 0;
-        for (let t = -radius; t <= radius; t++) {
-          const sx = horizontal ? x + t : x;
-          const sy = horizontal ? y : y + t;
-          if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
-          sum += source[sy * w + sx] * k[t + radius];
-        }
-        out[y * w + x] = sum;
-      }
-    }
-    return out;
-  };
-  return pass(pass(pixels, true), false);
-}
-
-/* Grid -------------------------------------------------------------------- */
-
-/** Stroke code per family (the `dir` byte), for the families that have one. */
-const FAMILY_STROKE = {
-  vertical: Stroke.Vertical,
-  left: Stroke.Vertical,
-  right: Stroke.Vertical,
-  slash: Stroke.Slash,
-  backslash: Stroke.Backslash,
-  dash: Stroke.Horizontal,
-  low: Stroke.Horizontal,
-  high: Stroke.Horizontal,
-  wave: Stroke.Horizontal,
-};
-const KNOTS = new Set(["cross", "dense"]);
-
-/**
- * The two targets the glyphs are matched against, at MATCH_W × MATCH_H px per
- * cell, blurred by MATCH_SIGMA:
- *  - lines: every centreline redrawn as an antialiased line of the glyphs' own
- *    stem width;
- *  - shade, inside the tone regions only (the head): the darkness, from the
- *    region's floor (paper) to TONE_FULL, scaled to the ink density of the
- *    densest glyph, so a dark patch asks for as much ink as a glyph can give.
- * `shaded` marks the cells whose centre lies in a tone region.
- */
-function renderTargets({ N, line, tone }, cols, rows, config, { stem, densest }) {
-  const W = cols * MATCH_W;
-  const H = rows * MATCH_H;
-  const sx = W / N;
-  const sy = H / N;
-  const r = stem / 2;
-  const regionAt = (px, py) =>
-    config.tone.find((e) => ((px - e.cx * N) / (e.rx * N)) ** 2 + ((py - e.cy * N) / (e.ry * N)) ** 2 <= 1);
-
-  const lines = new Float32Array(W * H);
-  const segment = (ax, ay, bx, by) => {
-    const dx = bx - ax;
-    const dy = by - ay;
-    const len2 = dx * dx + dy * dy;
-    const y0 = Math.max(0, Math.floor(Math.min(ay, by) - r - 1));
-    const y1 = Math.min(H - 1, Math.ceil(Math.max(ay, by) + r + 1));
-    const x0 = Math.max(0, Math.floor(Math.min(ax, bx) - r - 1));
-    const x1 = Math.min(W - 1, Math.ceil(Math.max(ax, bx) + r + 1));
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const px = x + 0.5 - ax;
-        const py = y + 0.5 - ay;
-        const t = len2 ? Math.max(0, Math.min(1, (px * dx + py * dy) / len2)) : 0;
-        const v = Math.max(0, Math.min(1, r + 0.5 - Math.hypot(px - t * dx, py - t * dy)));
-        if (v > lines[y * W + x]) lines[y * W + x] = v;
-      }
-    }
-  };
+/** Chamfer distance (px) from every ink pixel to the nearest paper: a stroke's half-width at its centreline. */
+function halfWidths(ink, N) {
+  const dist = new Float32Array(N * N);
+  for (let i = 0; i < N * N; i++) dist[i] = ink[i] ? Infinity : 0;
+  const D = Math.SQRT2;
   for (let y = 0; y < N; y++) {
     for (let x = 0; x < N; x++) {
-      if (!line[y * N + x]) continue;
-      const ax = (x + 0.5) * sx;
-      const ay = (y + 0.5) * sy;
-      segment(ax, ay, ax, ay);
-      // Forward neighbours only: each link is drawn once.
-      for (const [dx, dy] of [
-        [1, 0],
-        [0, 1],
-        [1, 1],
-        [-1, 1],
-      ]) {
-        const nx = x + dx;
-        const ny = y + dy;
-        if (nx >= 0 && nx < N && ny < N && line[ny * N + nx])
-          segment(ax, ay, (nx + 0.5) * sx, (ny + 0.5) * sy);
-      }
+      const i = y * N + x;
+      if (!dist[i]) continue;
+      let d = dist[i];
+      if (x) d = Math.min(d, dist[i - 1] + 1);
+      if (y) d = Math.min(d, dist[i - N] + 1);
+      if (x && y) d = Math.min(d, dist[i - N - 1] + D);
+      if (y && x < N - 1) d = Math.min(d, dist[i - N + 1] + D);
+      dist[i] = d;
     }
   }
-
-  const shade = new Float32Array(W * H);
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      const px = (x + 0.5) / sx;
-      const py = (y + 0.5) / sy;
-      const region = regionAt(px, py);
-      if (!region) continue;
-      const t = tone[Math.min(N - 1, Math.floor(py)) * N + Math.min(N - 1, Math.floor(px))];
-      shade[y * W + x] = densest * Math.max(0, Math.min(1, (t - region.floor) / (TONE_FULL - region.floor)));
+  for (let y = N - 1; y >= 0; y--) {
+    for (let x = N - 1; x >= 0; x--) {
+      const i = y * N + x;
+      if (!dist[i]) continue;
+      let d = dist[i];
+      if (x < N - 1) d = Math.min(d, dist[i + 1] + 1);
+      if (y < N - 1) d = Math.min(d, dist[i + N] + 1);
+      if (x < N - 1 && y < N - 1) d = Math.min(d, dist[i + N + 1] + D);
+      if (y < N - 1 && x) d = Math.min(d, dist[i + N - 1] + D);
+      dist[i] = d;
     }
   }
-
-  const shaded = new Uint8Array(cols * rows);
-  for (let row = 0; row < rows; row++)
-    for (let col = 0; col < cols; col++)
-      shaded[row * cols + col] = regionAt(((col + 0.5) * N) / cols, ((row + 0.5) * N) / rows) ? 1 : 0;
-
-  return {
-    W,
-    H,
-    lines: blur(lines, W, H, MATCH_SIGMA),
-    shade: blur(shade, W, H, MATCH_SIGMA),
-    shaded,
-  };
+  return dist;
 }
 
-function sampleGrid(traced, cols, config, glyphs) {
-  const { N, ink } = traced;
-  const rows = Math.round(cols * CELL_RATIO);
-  const cellW = N / cols;
-  const cellH = N / rows;
-  const navelX = config.navel.x * N;
-  const navelY = config.navel.y * N;
-  const total = cols * rows;
-  const { W, H, lines, shade, shaded } = renderTargets(traced, cols, rows, config, glyphs);
-  const PW = MATCH_W + 2 * PAD;
-  const PH = MATCH_H + 2 * PAD;
-  const patch = new Float32Array(PW * PH);
-  const lineShapes = glyphs.shapes.filter((s) => LINE_GLYPHS.includes(s.glyph));
-  const headShapes = glyphs.shapes.filter(
-    (s) => LINE_GLYPHS.includes(s.glyph) || HEAD_GLYPHS.includes(s.glyph),
-  );
-  const familyOfGlyph = new Map(
-    Object.entries(FAMILIES).flatMap(([family, list]) => [...list].map((glyph) => [glyph, family])),
-  );
+const NEIGHBOURS = [
+  [1, 0],
+  [1, 1],
+  [0, 1],
+  [-1, 1],
+  [-1, 0],
+  [-1, -1],
+  [0, -1],
+  [1, -1],
+];
 
-  /** Copies the cell's patch of a target, with its PAD margin (zero off the image); returns its sum inside the cell and its squared norm. */
-  const take = (target, col, row) => {
-    let inside = 0;
-    let norm = 0;
-    for (let y = 0; y < PH; y++) {
-      const ty = row * MATCH_H - PAD + y;
-      for (let x = 0; x < PW; x++) {
-        const tx = col * MATCH_W - PAD + x;
-        const v = tx >= 0 && ty >= 0 && tx < W && ty < H ? target[ty * W + tx] : 0;
-        patch[y * PW + x] = v;
-        norm += v * v;
-        if (x >= PAD && y >= PAD && x < PAD + MATCH_W && y < PAD + MATCH_H) inside += v;
-      }
-    }
-    return { inside, norm };
-  };
-  const dot = (shape) => {
-    let sum = 0;
-    for (let p = 0; p < patch.length; p++) sum += patch[p] * shape[p];
-    return sum;
-  };
-
-  let cells = [];
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < cols; col++) {
-      const i = row * cols + col;
+/**
+ * The centrelines walked into chains of pixels, in scan order (deterministic).
+ * A walk takes the unvisited neighbour that turns least from its recent
+ * heading, so a stroke runs straight on through a junction and the branch
+ * becomes a chain of its own. Walks start at the ends of strokes first; what
+ * is left (closed loops, the middles of strokes cut by a junction) is walked
+ * both ways from its first pixel and joined.
+ */
+function traceChains(line, N) {
+  const on = (x, y) => x >= 0 && y >= 0 && x < N && y < N && line[y * N + x] === 1;
+  const seen = new Uint8Array(N * N);
+  const degree = (x, y) => NEIGHBOURS.reduce((n, [dx, dy]) => n + (on(x + dx, y + dy) ? 1 : 0), 0);
+  const walk = (sx, sy) => {
+    const points = [[sx, sy]];
+    seen[sy * N + sx] = 1;
+    let [x, y, hx, hy] = [sx, sy, 0, 0];
+    for (;;) {
       let best = null;
-      if (shaded[i]) {
-        // Tone and shape together: least ‖patch − glyph‖², the empty cell (score 0) included.
-        // ‖patch‖² is the same for every candidate, so compare ‖glyph‖² − 2 ⟨patch, glyph⟩.
-        take(shade, col, row);
-        let bestScore = 0;
-        for (const candidate of headShapes) {
-          const score = candidate.norm - 2 * dot(candidate.shape);
-          if (score < bestScore) [best, bestScore] = [candidate, score];
-        }
-      } else {
-        // A line: the glyph whose shape correlates best (cosine), however much ink it has.
-        const { inside, norm } = take(lines, col, row);
-        if (inside < EMPTY * glyphs.stem * MATCH_H) continue;
-        let bestScore = -Infinity;
-        for (const candidate of lineShapes) {
-          const score = dot(candidate.shape) / Math.sqrt(candidate.norm * norm);
-          if (score > bestScore) [best, bestScore] = [candidate, score];
+      let bestScore = -Infinity;
+      for (const [dx, dy] of NEIGHBOURS) {
+        const nx = x + dx;
+        const ny = y + dy;
+        if (!on(nx, ny) || seen[ny * N + nx]) continue;
+        const step = Math.hypot(dx, dy);
+        // Straight on scores 1, a right angle 0; diagonal steps lose ties to straight ones.
+        const turn = hx || hy ? (dx * hx + dy * hy) / (step * Math.hypot(hx, hy)) : 0;
+        const score = turn - (step > 1 ? 0.05 : 0);
+        if (score > bestScore) [best, bestScore] = [[nx, ny], score];
+      }
+      // Never double back: a sharp reversal ends the chain.
+      if (!best || bestScore < -0.2) break;
+      [x, y] = best;
+      seen[y * N + x] = 1;
+      points.push(best);
+      // Heading over the last few steps, so one stair-step of the centreline does not steer it.
+      const back = points[Math.max(0, points.length - 5)];
+      hx = x - back[0];
+      hy = y - back[1];
+    }
+    return points;
+  };
+
+  const chains = [];
+  for (let y = 0; y < N; y++)
+    for (let x = 0; x < N; x++)
+      if (on(x, y) && !seen[y * N + x] && degree(x, y) === 1) chains.push(walk(x, y));
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      if (!on(x, y) || seen[y * N + x]) continue;
+      const forward = walk(x, y);
+      seen[y * N + x] = 0;
+      const backward = walk(x, y);
+      chains.push([...backward.reverse(), ...forward.slice(1)]);
+    }
+  }
+  return chains;
+}
+
+const lengthOf = (points) =>
+  points.reduce(
+    (sum, [x, y], i) => (i ? sum + Math.hypot(x - points[i - 1][0], y - points[i - 1][1]) : 0),
+    0,
+  );
+
+/** Moving average over ± SMOOTH points: the centreline's pixel stairs become a pen line. */
+function smooth(points) {
+  return points.map((_, i) => {
+    let sx = 0;
+    let sy = 0;
+    let n = 0;
+    for (let j = Math.max(0, i - SMOOTH), end = Math.min(points.length - 1, i + SMOOTH); j <= end; j++) {
+      sx += points[j][0];
+      sy += points[j][1];
+      n++;
+    }
+    return [sx / n, sy / n];
+  });
+}
+
+/** Normalised radius² of (x, y) in an ellipse given normalised to the crop: < 1 inside. */
+const ellipse = (e, N, x, y) => ((x / N - e.cx) / e.rx) ** 2 + ((y / N - e.cy) / e.ry) ** 2;
+
+/* Code -------------------------------------------------------------------- */
+
+/**
+ * This script's own source, comments stripped, whitespace collapsed and shown
+ * as "·" (an editor's visible whitespace): the text the figure is written in.
+ * A space would leave a hole in the pen line; the dot keeps every stroke
+ * continuous and still reads as code.
+ */
+async function codeStream() {
+  const source = await readFile(SELF, "utf8");
+  return `${source
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/^\s*\/\/.*$/gm, " ")
+    .replace(/\s+/g, " ")
+    .trim()} `.replace(/ /g, "·");
+}
+
+/* Layout ------------------------------------------------------------------ */
+
+/**
+ * Runs of code along the strokes, and the face's halftone cells, in the
+ * crop's pixel space. Each run: its path, font size, alpha and text.
+ */
+function layOut({ N, soft }, config, code) {
+  const ink = new Uint8Array(N * N);
+  for (let i = 0; i < N * N; i++) ink[i] = soft[i] > config.strokeThreshold ? 1 : 0;
+  const widths = halfWidths(ink, N);
+  const chains = traceChains(centrelines(ink, N), N);
+
+  const runs = [];
+  const dropped = [];
+  let cursor = 0;
+  for (const chain of chains) {
+    let points = smooth(chain);
+    const length = lengthOf(points);
+    const [mx, my] = points[points.length >> 1];
+    if (ellipse(config.face, N, mx, my) < FACE_CORE) continue;
+
+    let weight = 0;
+    let darkness = 0;
+    for (const [x, y] of chain) {
+      weight += widths[y * N + x];
+      darkness += soft[y * N + x];
+    }
+    weight /= chain.length;
+    darkness /= chain.length;
+    const hatch = darkness < HATCH_DARKNESS;
+    let font = Math.max(MIN_FONT, Math.min(MAX_FONT, BASE_FONT + WIDTH_FONT * weight));
+    if (hatch) font *= HATCH_FONT;
+    if (ellipse(config.head, N, mx, my) <= 1) font *= HEAD_FONT;
+    const glyphs = Math.floor(length / (font * ADVANCE));
+    if (glyphs < (hatch ? MIN_HATCH_GLYPHS : MIN_GLYPHS)) {
+      dropped.push(points);
+      continue;
+    }
+
+    // Read left to right; a near-vertical run reads downwards.
+    const dx = points[points.length - 1][0] - points[0][0];
+    const dy = points[points.length - 1][1] - points[0][1];
+    if (Math.abs(dx) > Math.abs(dy) * 0.3 ? dx < 0 : dy < 0) points = points.reverse();
+
+    const at = cursor % code.length;
+    let text = code.slice(at, at + glyphs);
+    if (text.length < glyphs) text += code.slice(0, glyphs - text.length);
+    cursor += glyphs;
+    runs.push({
+      points,
+      font,
+      alpha: hatch ? HATCH_ALPHA + darkness * 0.6 : Math.min(1, CONTOUR_ALPHA + darkness * 0.5),
+      text,
+    });
+  }
+
+  // The face: a halftone of the blurred ink on a monospace grid, feathered into the hair.
+  const tone = blur(soft, N, N, 0.8);
+  const { face } = config;
+  const advance = FACE_FONT * ADVANCE;
+  const line = advance / CELL;
+  const cells = [];
+  for (let y = (face.cy - face.ry) * N; y < (face.cy + face.ry) * N; y += line) {
+    for (let x = (face.cx - face.rx) * N; x < (face.cx + face.rx) * N; x += advance) {
+      const e = ellipse(face, N, x + advance / 2, y + line / 2);
+      if (e >= 1) continue;
+      let sum = 0;
+      let n = 0;
+      for (let py = Math.floor(y); py < y + line; py++) {
+        for (let px = Math.floor(x); px < x + advance; px++) {
+          sum += tone[py * N + px];
+          n++;
         }
       }
-      if (!best) continue;
-
-      const x0 = Math.floor(col * cellW);
-      const x1 = Math.max(x0 + 1, Math.floor((col + 1) * cellW));
-      const y0 = Math.floor(row * cellH);
-      const y1 = Math.max(y0 + 1, Math.floor((row + 1) * cellH));
-      let sum = 0;
-      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) sum += ink[y * N + x];
-      const family = familyOfGlyph.get(best.glyph);
+      const feather = Math.min(1, (1 - Math.sqrt(e)) / FACE_FEATHER);
+      const density = Math.min(1, (sum / n) * FACE_GAIN) * feather;
+      if (density < 0.08) continue;
       cells.push({
-        i,
-        glyph: best.glyph,
-        stroke: (FAMILY_STROKE[family] ?? Stroke.None) | (KNOTS.has(family) ? CROSSING : 0),
-        // Leonardo's weight: the ink, against one stroke of STROKE_PX crossing the cell.
-        coverage: Math.max(
-          LINE_COVERAGE,
-          Math.round(255 * Math.min(1, sum / (STROKE_PX * Math.max(cellW, cellH)))),
-        ),
-        distance: Math.hypot((col + 0.5) * cellW - navelX, (row + 0.5) * cellH - navelY),
+        x,
+        y: y + line * 0.78,
+        glyph: FACE_RAMP[Math.min(FACE_RAMP.length - 1, Math.floor(density * FACE_RAMP.length))],
+        alpha: 0.3 + 0.7 * density,
       });
     }
   }
+  return { runs, cells, dropped };
+}
 
-  // A glyph with no glyph around it is a speck the matching found, not a stroke.
-  const lit = new Uint8Array(total);
-  for (const cell of cells) lit[cell.i] = 1;
-  const linked = (i) => {
-    const col = i % cols;
-    const row = (i / cols) | 0;
-    for (let dy = -1; dy <= 1; dy++)
-      for (let dx = -1; dx <= 1; dx++) {
-        const c = col + dx;
-        const r = row + dy;
-        if ((dx || dy) && c >= 0 && r >= 0 && c < cols && r < rows && lit[r * cols + c]) return true;
-      }
-    return false;
-  };
-  cells = cells.filter((cell) => linked(cell.i));
+/** Monospace cell width / height of the face halftone (the site's glyph grids use the same). */
+const CELL = 0.6;
 
-  let near = Infinity;
-  let far = 0;
-  for (const cell of cells) {
-    near = Math.min(near, cell.distance);
-    far = Math.max(far, cell.distance);
-  }
+const escape = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-  const mask = new Uint8Array(Math.ceil(total / 8));
-  const coverage = new Uint8Array(cells.length);
-  const dir = new Uint8Array(cells.length);
-  const order = new Uint8Array(cells.length);
-  const text = new Array(total).fill(" ");
-  cells.forEach((cell, k) => {
-    mask[cell.i >> 3] |= 1 << (cell.i & 7);
-    coverage[k] = cell.coverage;
-    dir[k] = cell.stroke;
-    order[k] = Math.round((255 * (cell.distance - near)) / Math.max(1, far - near));
-    text[cell.i] = cell.glyph;
-  });
-
-  const rowsText = [];
-  for (let row = 0; row < rows; row++)
-    rowsText.push(
-      text
-        .slice(row * cols, (row + 1) * cols)
-        .join("")
-        .trimEnd(),
+/** The layout as an SVG document over the crop (viewBox N × N), white glyphs: only their alpha is kept. */
+function svgOf({ runs, cells }, N, font, width) {
+  const body = [];
+  runs.forEach((run, k) => {
+    const d = `M${run.points.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join("L")}`;
+    // dy centres the glyphs' x-height on the stroke rather than sitting them on it.
+    body.push(
+      `<path id="r${k}" d="${d}"/>` +
+        `<text font-size="${run.font.toFixed(2)}" fill-opacity="${run.alpha.toFixed(3)}" dy="${(run.font * 0.36).toFixed(2)}">` +
+        `<textPath href="#r${k}">${escape(run.text)}</textPath></text>`,
     );
+  });
+  for (const cell of cells) {
+    body.push(
+      `<text x="${cell.x.toFixed(1)}" y="${cell.y.toFixed(1)}" font-size="${FACE_FONT}" fill-opacity="${cell.alpha.toFixed(3)}">${escape(cell.glyph)}</text>`,
+    );
+  }
+  return (
+    `<!doctype html><meta charset="utf-8"><style>` +
+    `@font-face{font-family:M;src:url(data:font/woff2;base64,${font})}` +
+    `html,body{margin:0;background:transparent}` +
+    `svg{display:block;width:${width}px;height:${width}px}` +
+    `path{fill:none}text{font-family:M;fill:#fff;font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;text-rendering:geometricPrecision}` +
+    `</style><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${N} ${N}">${body.join("")}</svg>`
+  );
+}
 
-  const base64 = (bytes) => Buffer.from(bytes).toString("base64");
-  return {
-    cols,
-    rows,
-    mask: base64(mask),
-    coverage: base64(coverage),
-    dir: base64(dir),
-    order: base64(order),
-    text: rowsText.join("\n"),
-  };
+/** The bone token's RGB, read from tokens.css so the image never drifts from the palette. */
+async function bone() {
+  const css = await readFile(TOKENS, "utf8");
+  const hex = css.match(/--color-bone:\s*#([0-9a-f]{6})/i)?.[1];
+  if (!hex) throw new Error("[drawing] --color-bone not found in tokens.css");
+  return [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+}
+
+/** Rasterises the layout at each width in Chromium; returns each width's alpha channel. */
+async function rasterise(layout, N) {
+  const font = (await readFile(FONT)).toString("base64");
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage({ deviceScaleFactor: 1 });
+    const alphas = new Map();
+    for (const width of SIZES) {
+      await page.setViewportSize({ width, height: width });
+      await page.setContent(svgOf(layout, N, font, width));
+      await page.evaluate(() => document.fonts.load("16px M"));
+      const png = await page.locator("svg").screenshot({ omitBackground: true });
+      alphas.set(width, await sharp(png).extractChannel("alpha").raw().toBuffer());
+    }
+    return alphas;
+  } finally {
+    await browser.close();
+  }
 }
 
 /* Main -------------------------------------------------------------------- */
@@ -707,16 +611,28 @@ function sampleGrid(traced, cols, config, glyphs) {
 async function main() {
   const config = JSON.parse(await readFile(CONFIG, "utf8"));
   const traced = await loadInk(config);
-  const glyphs = await loadGlyphs();
+  const layout = layOut(traced, config, await codeStream());
+  const { N } = traced;
 
   const debug = process.argv.indexOf("--debug");
   if (debug > 0) {
     const dir = resolve(process.argv[debug + 1]);
     await mkdir(dir, { recursive: true });
-    const pixels = Buffer.from(traced.ink.map((v) => 255 - Math.round(v * 255)));
-    await sharp(pixels, { raw: { width: traced.N, height: traced.N, channels: 1 } })
+    const pixels = Buffer.from(traced.soft.map((v) => 255 - Math.round(v * 255)));
+    await sharp(pixels, { raw: { width: N, height: N, channels: 1 } })
       .png()
       .toFile(resolve(dir, "ink.png"));
+    const font = (await readFile(FONT)).toString("base64");
+    await writeFile(resolve(dir, "layout.html"), svgOf(layout, N, font, 900));
+    const polyline = (points, colour) =>
+      `<polyline fill="none" stroke="${colour}" stroke-width="2" points="${points.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" ")}"/>`;
+    await writeFile(
+      resolve(dir, "chains.html"),
+      `<body style="margin:0;background:#000"><svg viewBox="0 0 ${N} ${N}" style="width:1400px">` +
+        layout.runs.map((run) => polyline(run.points, "#fff")).join("") +
+        layout.dropped.map((points) => polyline(points, "#f33")).join("") +
+        "</svg>",
+    );
   }
 
   const { left, top, size } = config.crop;
@@ -727,29 +643,47 @@ async function main() {
     .webp({ quality: 65 })
     .toFile(SCAN_OUT);
 
-  const data = {
-    version: 1,
-    source: "vitruvian-man.jpg",
-    cellRatio: CELL_RATIO,
-    levels: LEVELS,
-    geometry: { square: config.square, circle: config.circle, navel: config.navel },
-    grids: {
-      desktop: sampleGrid(traced, config.colsDesktop, config, glyphs),
-      mobile: sampleGrid(traced, config.colsMobile, config, glyphs),
-    },
-  };
+  // Bone where there is ink, everywhere: the colour channels are flat, so only the alpha costs bytes.
+  const [r, g, b] = await bone();
+  const alphas = await rasterise(layout, N);
+  await mkdir(IMAGE_DIR, { recursive: true });
+  const sources = { avif: [], webp: [] };
+  const weights = [];
+  for (const width of SIZES) {
+    const image = sharp({
+      create: { width, height: width, channels: 3, background: { r, g, b } },
+    }).joinChannel(alphas.get(width), { raw: { width, height: width, channels: 1 } });
+    const raw = await image.raw().toBuffer();
+    const pixels = () => sharp(raw, { raw: { width, height: width, channels: 4 } });
+    for (const [format, encode] of [
+      ["avif", (s) => s.avif({ quality: 62, effort: 7 })],
+      ["webp", (s) => s.webp({ quality: 90, alphaQuality: 100, effort: 6 })],
+    ]) {
+      const name = `vitruvian-${width}.${format}`;
+      const bytes = await encode(pixels()).toBuffer();
+      await writeFile(resolve(IMAGE_DIR, name), bytes);
+      sources[format].push({ src: `${IMAGE_URL}/${name}`, width });
+      weights.push(`${name} ${(bytes.length / 1024).toFixed(0)} KB`);
+    }
+  }
 
+  const glyphs = layout.runs.reduce((sum, run) => sum + run.text.length, 0);
+  const data = {
+    version: 2,
+    source: "vitruvian-man.jpg",
+    geometry: { square: config.square, circle: config.circle, navel: config.navel },
+    image: { width: Math.max(...SIZES), height: Math.max(...SIZES), sources },
+    stats: { strokes: layout.runs.length, glyphs, halftone: layout.cells.length },
+  };
   const json = `${JSON.stringify(data)}\n`;
   const bytes = Buffer.byteLength(json);
   await mkdir(dirname(OUT), { recursive: true });
   await writeFile(OUT, json);
 
-  const { desktop, mobile } = data.grids;
-  const inkCells = (grid) => Buffer.from(grid.order, "base64").length;
   console.log(
-    `[drawing] ${desktop.cols}×${desktop.rows} (${inkCells(desktop)} ink) + ` +
-      `${mobile.cols}×${mobile.rows} (${inkCells(mobile)} ink) → ` +
-      `${(bytes / 1024).toFixed(1)} KB (budget ${BUDGET / 1024} KB)`,
+    `[drawing] ${layout.runs.length} strokes, ${glyphs} glyphs of code, ${layout.cells.length} halftone cells\n` +
+      `[drawing] ${weights.join(", ")}\n` +
+      `[drawing] vitruvian.json ${(bytes / 1024).toFixed(1)} KB (budget ${BUDGET / 1024} KB)`,
   );
   if (bytes > BUDGET) {
     console.error(`[drawing] over budget by ${bytes - BUDGET} bytes`);

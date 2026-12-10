@@ -9,7 +9,7 @@ import { DrawingLab, type TracerConfig } from "./DrawingLab";
 export const metadata = pageMetadata({
   path: "/lab/drawing/",
   title: "Lab · Drawing",
-  description: "Tuning bench for the line-drawing component that traces the Vitruvian study.",
+  description: "Tuning bench for the drawing component that writes the Vitruvian study in code.",
 });
 
 /*
@@ -24,10 +24,10 @@ export default function DrawingLabPage() {
         <p className="col-span-full font-mono text-label text-dust uppercase">T09c · Glyph line drawing</p>
         <h1 className="col-span-full font-display text-display-l font-black uppercase">Drawing</h1>
         <p className="col-span-full max-w-measure text-body-l md:col-span-6">
-          Tuning bench for the traced figure. Scrub the sequence, switch grids, and lay the configured square,
-          circle and navel over the scan before editing{" "}
-          <code className="font-mono text-small">assets-src/vitruvian/config.json</code> and re-running{" "}
-          <code className="font-mono text-small">pnpm drawing</code>.
+          Tuning bench for the traced figure: micrography, every pen stroke a line of code. Scrub the
+          sequence, switch stage widths, and lay the configured square, circle, navel, head and face over the
+          scan before editing <code className="font-mono text-small">assets-src/vitruvian/config.json</code>{" "}
+          and re-running <code className="font-mono text-small">pnpm drawing</code>.
         </p>
         <p className="col-span-full font-mono text-label uppercase">
           <Link href="/lab/">← Lab</Link>
